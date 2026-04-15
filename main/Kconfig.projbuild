@@ -1,0 +1,63 @@
+menu "Logic Capture Configuration"
+
+    config LOGIC_CAPTURE_SAMPLE_RATE_HZ
+        int "Sample rate (Hz)"
+        default 1000000
+        help
+            Sample rate for logic capture in Hz.
+
+    config LOGIC_CAPTURE_NUM_CHANNELS
+        int "Number of channels"
+        range 1 16
+        default 4
+        help
+            Number of logic channels to capture.
+
+    config LOGIC_CAPTURE_GPIO_D0
+        int "Channel 0 GPIO"
+        default 10
+
+    config LOGIC_CAPTURE_GPIO_D1
+        int "Channel 1 GPIO"
+        default 11
+
+    config LOGIC_CAPTURE_GPIO_D2
+        int "Channel 2 GPIO"
+        default 12
+
+    config LOGIC_CAPTURE_GPIO_D3
+        int "Channel 3 GPIO"
+        default 13
+
+    config LOGIC_CAPTURE_GPIO_D4
+        int "Channel 4 GPIO"
+        default -1
+
+    config LOGIC_CAPTURE_GPIO_D5
+        int "Channel 5 GPIO"
+        default -1
+
+    config LOGIC_CAPTURE_GPIO_D6
+        int "Channel 6 GPIO"
+        default -1
+
+    config LOGIC_CAPTURE_GPIO_D7
+        int "Channel 7 GPIO"
+        default -1
+
+    config LOGIC_CAPTURE_ENABLE_GPIO
+        int "Enable/valid input GPIO (-1 to disable)"
+        default -1
+        help
+            GPIO pin for an external enable/valid signal.
+            When active, the capture records samples. Set to -1 for
+            continuous capture without an enable pin.
+
+    config LOGIC_CAPTURE_ENABLE_ACTIVE_LOW
+        bool "Enable pin is active-low"
+        default n
+        depends on LOGIC_CAPTURE_ENABLE_GPIO != -1
+        help
+            If set, the enable pin is active when driven low.
+
+endmenu
