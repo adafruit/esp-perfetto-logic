@@ -1,4 +1,5 @@
 #include <string.h>
+#include <inttypes.h>
 #include "logic_capture.h"
 #include "driver/parlio_rx.h"
 #include "esp_heap_caps.h"
@@ -7,25 +8,21 @@
 #include "hal/cache_hal.h"
 #include "hal/cache_ll.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "soc/parl_io_reg.h"
 
 static const char *TAG = "logic_capture";
 
 #define DEFAULT_BUF_SIZE    (16 * 1024)
-#define RECV_QUEUE_DEPTH    8
 #define PARLIO_QUEUE_DEPTH  10
-
-typedef struct {
-    const uint8_t *data;
-    size_t size;
-} recv_data_t;
-
 struct logic_capture {
     parlio_rx_unit_handle_t rx_unit;
     parlio_rx_delimiter_handle_t delimiter;
     uint8_t *dma_buf;
-    size_t dma_buf_size;
-    QueueHandle_t recv_queue;
+    size_t dma_buf_size;                    // total DMA buffer (capture_size + padding)
+    size_t capture_size;                    // requested capture size (returned to caller)
+    volatile size_t bytes_written;          // total bytes DMA has completed (ISR)
+    SemaphoreHandle_t data_ready;           // signalled by ISR on each chunk
     uint32_t sample_rate_hz;
     uint32_t channel_count;
     bool use_enable_pin;
@@ -35,12 +32,9 @@ struct logic_capture {
 static bool on_partial_recv(parlio_rx_unit_handle_t rx_unit, const parlio_rx_event_data_t *edata, void *user_data)
 {
     logic_capture_handle_t handle = (logic_capture_handle_t)user_data;
-    recv_data_t item = {
-        .data = edata->data,
-        .size = edata->recv_bytes,
-    };
+    handle->bytes_written += edata->recv_bytes;
     BaseType_t woken = pdFALSE;
-    xQueueSendFromISR(handle->recv_queue, &item, &woken);
+    xSemaphoreGiveFromISR(handle->data_ready, &woken);
     return woken == pdTRUE;
 }
 
@@ -71,13 +65,22 @@ esp_err_t logic_capture_init(const logic_capture_config_t *config, logic_capture
     handle->channel_count = data_width;
     handle->use_enable_pin = (config->enable_gpio >= 0);
 
-    // Allocate DMA buffer — prefer PSRAM for large captures, fall back to internal
-    size_t buf_size = config->buf_size ? config->buf_size : DEFAULT_BUF_SIZE;
+    // eof_data_len controls the chunk size for partial receive callbacks.
+    // Must be a multiple of DMA node size (4032) so nodes divide evenly
+    // with no stash buffer tail.
+    size_t eof_len = 4032 * 16;  // 64512
+
+    // Allocate DMA buffer — prefer PSRAM for large captures, fall back to internal.
+    // Add one extra eof_len of padding so DMA has runway to finish its current
+    // chunk after we've received enough data, before we stop it.
+    size_t capture_size = config->buf_size ? config->buf_size : DEFAULT_BUF_SIZE;
     uint32_t ext_alignment = cache_hal_get_cache_line_size(CACHE_LL_LEVEL_EXT_MEM, CACHE_TYPE_DATA);
     uint32_t int_alignment = cache_hal_get_cache_line_size(CACHE_LL_LEVEL_INT_MEM, CACHE_TYPE_DATA);
     uint32_t alignment = ext_alignment > int_alignment ? ext_alignment : int_alignment;
     if (alignment < 4) alignment = 4;
-    buf_size &= ~(alignment - 1);
+    capture_size &= ~(alignment - 1);
+    if (eof_len > capture_size) eof_len = capture_size;
+    size_t buf_size = capture_size + eof_len;
     handle->dma_buf = heap_caps_aligned_calloc(alignment, 1, buf_size,
                                                 MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
     if (!handle->dma_buf) {
@@ -87,6 +90,7 @@ esp_err_t logic_capture_init(const logic_capture_config_t *config, logic_capture
     }
     ESP_GOTO_ON_FALSE(handle->dma_buf, ESP_ERR_NO_MEM, err, TAG, "no memory for DMA buffer");
     handle->dma_buf_size = buf_size;
+    handle->capture_size = capture_size;
 
     // Determine sample rate
     uint32_t src_freq_hz = 0;
@@ -112,13 +116,6 @@ esp_err_t logic_capture_init(const logic_capture_config_t *config, logic_capture
     memcpy(rx_cfg.data_gpio_nums, config->data_gpio, sizeof(rx_cfg.data_gpio_nums));
 
     ESP_GOTO_ON_ERROR(parlio_new_rx_unit(&rx_cfg, &handle->rx_unit), err, TAG, "failed to create RX unit");
-
-    // eof_data_len controls the chunk size for partial receive callbacks.
-    // Keep it within the 16-bit hardware limit (max 65535), independent of
-    // the total DMA buffer size.
-    size_t eof_len = buf_size < 65535 ? buf_size : 65535;
-    // Align down to a power-of-2 friendly size
-    if (eof_len > 16384) eof_len = 16384;
 
     // Create delimiter
     if (handle->use_enable_pin) {
@@ -152,9 +149,9 @@ esp_err_t logic_capture_init(const logic_capture_config_t *config, logic_capture
     ESP_GOTO_ON_ERROR(parlio_rx_unit_register_event_callbacks(handle->rx_unit, &cbs, handle),
                       err, TAG, "failed to register callbacks");
 
-    // Create receive queue
-    handle->recv_queue = xQueueCreate(RECV_QUEUE_DEPTH, sizeof(recv_data_t));
-    ESP_GOTO_ON_FALSE(handle->recv_queue, ESP_ERR_NO_MEM, err, TAG, "no memory for recv queue");
+    // Create binary semaphore for ISR -> reader notification
+    handle->data_ready = xSemaphoreCreateBinary();
+    ESP_GOTO_ON_FALSE(handle->data_ready, ESP_ERR_NO_MEM, err, TAG, "no memory for semaphore");
 
     *out_handle = handle;
     return ESP_OK;
@@ -169,7 +166,9 @@ esp_err_t logic_capture_start(logic_capture_handle_t handle)
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "null handle");
     ESP_RETURN_ON_FALSE(!handle->running, ESP_ERR_INVALID_STATE, TAG, "already running");
 
-    xQueueReset(handle->recv_queue);
+    handle->bytes_written = 0;
+    xSemaphoreTake(handle->data_ready, 0);  // clear any stale signal
+    REG_WRITE(PARL_IO_INT_CLR_REG, PARL_IO_RX_FIFO_WOVF_INT_CLR);  // clear stale overflow
 
     ESP_RETURN_ON_ERROR(parlio_rx_unit_enable(handle->rx_unit, true), TAG, "failed to enable RX unit");
 
@@ -194,12 +193,20 @@ esp_err_t logic_capture_read(logic_capture_handle_t handle, const uint8_t **data
     ESP_RETURN_ON_FALSE(handle && data && size, ESP_ERR_INVALID_ARG, TAG, "null argument");
 
     TickType_t ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-    recv_data_t item;
-    if (xQueueReceive(handle->recv_queue, &item, ticks) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
+
+    // Wait until we have enough data. The DMA buffer has one extra chunk of
+    // padding beyond capture_size, giving us time to stop before it wraps.
+    while (handle->bytes_written < handle->capture_size) {
+        if (xSemaphoreTake(handle->data_ready, ticks) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
     }
-    *data = item.data;
-    *size = item.size;
+
+    // Stop DMA before it wraps into the padding and overwrites the beginning
+    logic_capture_stop(handle);
+
+    *data = handle->dma_buf;
+    *size = handle->capture_size;
     return ESP_OK;
 }
 
@@ -207,6 +214,13 @@ esp_err_t logic_capture_stop(logic_capture_handle_t handle)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "null handle");
     if (!handle->running) return ESP_OK;
+
+    // Check for PARLIO RX FIFO overflow before stopping
+    uint32_t int_raw = REG_READ(PARL_IO_INT_RAW_REG);
+    if (int_raw & PARL_IO_RX_FIFO_WOVF_INT_RAW) {
+        ESP_LOGE(TAG, "PARLIO RX FIFO overflow detected — captured data is corrupt");
+        REG_WRITE(PARL_IO_INT_CLR_REG, PARL_IO_RX_FIFO_WOVF_INT_CLR);
+    }
 
     if (!handle->use_enable_pin) {
         parlio_rx_soft_delimiter_start_stop(handle->rx_unit, handle->delimiter, false);
@@ -229,8 +243,8 @@ esp_err_t logic_capture_deinit(logic_capture_handle_t handle)
     if (handle->rx_unit) {
         parlio_del_rx_unit(handle->rx_unit);
     }
-    if (handle->recv_queue) {
-        vQueueDelete(handle->recv_queue);
+    if (handle->data_ready) {
+        vSemaphoreDelete(handle->data_ready);
     }
     if (handle->dma_buf) {
         free(handle->dma_buf);

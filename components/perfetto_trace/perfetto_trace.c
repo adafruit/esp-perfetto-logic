@@ -241,6 +241,8 @@ void perfetto_trace_emit_end(perfetto_trace_handle_t h)
     // Empty Trace.packet: field 1, wire type 2 (LEN), length 0
     static const uint8_t sentinel[2] = {0x0A, 0x00};
     sump_io_write(h->io, sentinel, sizeof(sentinel), portMAX_DELAY);
+
+    ESP_LOGI(TAG, "trace_feed processed %" PRIu64 " samples", h->sample_idx);
 }
 
 void perfetto_trace_deinit(perfetto_trace_handle_t handle)
