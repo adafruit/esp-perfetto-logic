@@ -5,6 +5,9 @@
 #include "esp_heap_caps.h"
 #include "esp_check.h"
 #include "esp_clk_tree.h"
+#include "esp_cache.h"
+#include "esp_memory_utils.h"
+#include "esp_log.h"
 #include "hal/cache_hal.h"
 #include "hal/cache_ll.h"
 #include "freertos/FreeRTOS.h"
@@ -79,7 +82,12 @@ esp_err_t logic_capture_init(const logic_capture_config_t *config, logic_capture
     uint32_t alignment = ext_alignment > int_alignment ? ext_alignment : int_alignment;
     if (alignment < 4) alignment = 4;
     capture_size &= ~(alignment - 1);
-    if (eof_len > capture_size) eof_len = capture_size;
+    // Put the frame end (EOF) past the data handed back: on the ESP32-S31 the
+    // DMA never writes the last ~4 KB before each EOF.  A frame is at most
+    // 64512 bytes, so captures up to LOGIC_CAPTURE_CLEAN_MAX_BYTES come back
+    // whole; longer ones have that hole at every 64512-byte boundary.
+    size_t frame = ((capture_size + LOGIC_CAPTURE_EOF_MARGIN + 4031) / 4032) * 4032;
+    if (frame < eof_len) eof_len = frame;
     size_t buf_size = capture_size + eof_len;
     handle->dma_buf = heap_caps_aligned_calloc(alignment, 1, buf_size,
                                                 MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
@@ -196,7 +204,15 @@ esp_err_t logic_capture_read(logic_capture_handle_t handle, const uint8_t **data
 
     // Wait until we have enough data. The DMA buffer has one extra chunk of
     // padding beyond capture_size, giving us time to stop before it wraps.
-    while (handle->bytes_written < handle->capture_size) {
+    // Run one DMA node (<= 4095 bytes) past capture_size before stopping, so
+    // the node holding the last requested bytes is surely complete.  (The
+    // stale data seen at the end of S31 captures was the EOF hole; see
+    // logic_capture_init().)
+    size_t want = handle->capture_size + 4096;
+    if (want > handle->dma_buf_size) {
+        want = handle->dma_buf_size;
+    }
+    while (handle->bytes_written < want) {
         if (xSemaphoreTake(handle->data_ready, ticks) != pdTRUE) {
             return ESP_ERR_TIMEOUT;
         }
@@ -204,6 +220,17 @@ esp_err_t logic_capture_read(logic_capture_handle_t handle, const uint8_t **data
 
     // Stop DMA before it wraps into the padding and overwrites the beginning
     logic_capture_stop(handle);
+
+    // Drop any cached copy of the buffer before the CPU reads what the DMA
+    // wrote (the PARLIO driver only syncs internal memory on some targets).
+    // Harmless where the buffer is not cached.
+    if (esp_ptr_external_ram(handle->dma_buf) || esp_ptr_internal(handle->dma_buf)) {
+        esp_err_t err = esp_cache_msync(handle->dma_buf, handle->dma_buf_size,
+                                        ESP_CACHE_MSYNC_FLAG_DIR_M2C | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+        if (err != ESP_OK && err != ESP_ERR_NOT_SUPPORTED) {
+            ESP_LOGW(TAG, "cache invalidate failed: %s", esp_err_to_name(err));
+        }
+    }
 
     *data = handle->dma_buf;
     *size = handle->capture_size;
